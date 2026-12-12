@@ -193,4 +193,60 @@ CREATE TABLE IF NOT EXISTS email_checks (
 CREATE INDEX IF NOT EXISTS idx_email_checks_user ON email_checks(user_id);
 `);
 
+// ---------- portfolio ----------
+// A creator's public portfolio at /p/<handle>, built from their deliveries. Nothing is public until the
+// creator publishes the portfolio (portfolio_public) and adds a delivery to it. handle is the address,
+// portfolio_contact an email or link shown as "Get in touch".
+{
+  const cols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  for (const [name, type] of [['handle', 'TEXT'], ['portfolio_public', 'INTEGER NOT NULL DEFAULT 0'], ['portfolio_contact', 'TEXT']])
+    if (!cols.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${type}`);
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_handle ON users(handle)');
+  // Set when the creator says "Not this one" to a delivery the portfolio suggests, so it stops suggesting it.
+  if (!db.prepare('PRAGMA table_info(projects)').all().some((c) => c.name === 'portfolio_dismissed'))
+    db.exec('ALTER TABLE projects ADD COLUMN portfolio_dismissed INTEGER NOT NULL DEFAULT 0');
+}
+// One piece of work in the portfolio, made from a delivery. It outlives the delivery: when the delivery
+// is deleted (by hand or by auto-delete) project_id goes NULL and the work stays, with its files.
+// visible = 0 keeps it in the creator's list but off the public page.
+// Each file keeps its own copy of the original's address (stored_name, storage, project_dir), so the
+// original bytes are kept when the delivery's copy goes (see removeAssetFiles in server.js), plus its
+// own thumbnail and screen-sized view (pf-<id>.jpg / pf-<id>-v.jpg), so asset ids can be reused safely.
+db.exec(`
+CREATE TABLE IF NOT EXISTS portfolio_works (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  type TEXT,
+  client_name TEXT,
+  show_client INTEGER NOT NULL DEFAULT 0,
+  description TEXT,
+  year TEXT,
+  cover_item_id INTEGER,
+  position INTEGER NOT NULL DEFAULT 0,
+  visible INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_pf_works_user ON portfolio_works(user_id);
+CREATE INDEX IF NOT EXISTS idx_pf_works_project ON portfolio_works(project_id);
+CREATE TABLE IF NOT EXISTS portfolio_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  work_id INTEGER NOT NULL REFERENCES portfolio_works(id) ON DELETE CASCADE,
+  asset_id INTEGER REFERENCES assets(id) ON DELETE SET NULL,
+  project_dir INTEGER NOT NULL,
+  original_name TEXT NOT NULL,
+  stored_name TEXT NOT NULL,
+  storage TEXT,
+  mime TEXT,
+  size INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  thumb_name TEXT,
+  view_name TEXT,
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pf_items_work ON portfolio_items(work_id);
+CREATE INDEX IF NOT EXISTS idx_pf_items_stored ON portfolio_items(stored_name);
+`);
+
 module.exports = { db, DATA_DIR };

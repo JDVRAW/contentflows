@@ -194,8 +194,11 @@ app.post('/logout', (req, res) => {
 });
 
 // ---------- storage plans ----------
-const usedBytes = (userId) => db.prepare(`SELECT COALESCE(SUM(a.size), 0) AS n FROM assets a
-  JOIN projects p ON p.id = a.project_id WHERE p.user_id = ?`).get(userId).n;
+// Portfolio files whose delivery copy is gone still take space, so they count too.
+const usedBytes = (userId) => db.prepare(`SELECT
+  (SELECT COALESCE(SUM(a.size), 0) FROM assets a JOIN projects p ON p.id = a.project_id WHERE p.user_id = ?) +
+  (SELECT COALESCE(SUM(i.size), 0) FROM portfolio_items i JOIN portfolio_works w ON w.id = i.work_id
+    WHERE w.user_id = ? AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.stored_name = i.stored_name)) AS n`).get(userId, userId).n;
 // Space held by uploads that are still in progress, so parallel uploads can't overshoot the plan.
 const reserved = new Map();
 const reservedBytes = (userId) => {
@@ -360,7 +363,9 @@ app.get('/projects/:id', requireUser, ownProject, (req, res) => {
     mail: { enabled: mail.enabled, partlySet: mail.partlySet, verified: !!req.user.email_verified, email: req.user.email, sent: !!req.query.emailed, error: req.query.mail_error, maxTo: MAIL_MAX_TO },
     stats: { views: stats.views || 0, downloads: stats.downloads || 0, last: stats.last },
     origin: originOf(req), direct: storage.enabled, storageMissing: storage.partlySet, usage: usage(req.user),
-    vault: !!vault.connected(req.user) }));
+    vault: !!vault.connected(req.user),
+    portfolio: { work: db.prepare(`SELECT w.id, w.visible, (SELECT COUNT(*) FROM portfolio_items i WHERE i.work_id = w.id) AS item_count
+      FROM portfolio_works w WHERE w.project_id = ?`).get(p.id), visual: assets.some((a) => a.kind === 'image' || a.kind === 'video') } }));
 });
 
 app.post('/projects/:id/settings', requireUser, ownProject, (req, res) => {
@@ -433,7 +438,19 @@ app.post('/projects/:id/cover/:aid', requireUser, ownProject, (req, res) => {
   res.redirect(`/projects/${req.project.id}`);
 });
 
+// A file shown in the portfolio keeps its original when the delivery's copy goes: the portfolio has its
+// own thumbnail and view, so only the original bytes are shared (see portfolio_items in src/db.js).
+const inPortfolio = (storedName) => !!db.prepare('SELECT 1 FROM portfolio_items WHERE stored_name = ?').get(storedName);
+function removeOriginal(a) {
+  if (a.storage === 's3') { if (storage.enabled) storage.remove(a.stored_name); }
+  else fs.rm(path.join(UPLOADS, String(a.project_id), a.stored_name), { force: true }, () => {});
+}
 function removeAssetFiles(a) {
+  if (inPortfolio(a.stored_name)) {
+    if (a.thumb_name) fs.rm(path.join(THUMBS, a.thumb_name), { force: true }, () => {});
+    if (a.view_name) { if (a.storage === 's3') { if (storage.enabled) storage.remove(a.view_name); } else fs.rm(path.join(THUMBS, a.view_name), { force: true }, () => {}); }
+    return;
+  }
   if (a.storage === 's3') { if (storage.enabled) storage.remove(a.stored_name); }
   else fs.rm(path.join(UPLOADS, String(a.project_id), a.stored_name), { force: true }, () => {});
   if (a.thumb_name) fs.rm(path.join(THUMBS, a.thumb_name), { force: true }, () => {});
@@ -702,7 +719,8 @@ const upload = multer({
 // Uploads cut off by a restart (a redeploy, a crash) leave files that no asset points to.
 // Nothing is uploading while the server starts, so any such file is safe to remove then.
 function sweepUnfinishedUploads() {
-  const kept = new Set(db.prepare("SELECT project_id || '/' || stored_name AS k FROM assets WHERE storage IS NULL").all().map((r) => r.k));
+  const kept = new Set(db.prepare(`SELECT project_id || '/' || stored_name AS k FROM assets WHERE storage IS NULL
+    UNION SELECT project_dir || '/' || stored_name FROM portfolio_items WHERE storage IS NULL`).all().map((r) => r.k));
   let count = 0, bytes = 0;
   for (const dir of fs.readdirSync(UPLOADS)) {
     let names;
@@ -1525,6 +1543,312 @@ app.get('/brand/:file', (req, res) => {
   res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
   res.set('X-Content-Type-Options', 'nosniff');
   res.sendFile(path.join(BRAND, f), { maxAge: '365d', immutable: true }, (e) => { if (e && !res.headersSent) res.status(404).end(); });
+});
+
+// ---------- portfolio ----------
+// Each creator can publish a portfolio at /p/<handle>, made from their deliveries. The portfolio page
+// suggests every delivery with photos or films, with a cover and files already picked, but nothing is
+// public until the creator adds a delivery and publishes the portfolio. Clients' names stay off unless
+// the creator turns them on per piece of work.
+const PF_AUTO_FILES = 12; // files picked for a new piece of work
+const PF_MAX_FILES = 60;
+const HANDLE_RE = /^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$/;
+const RESERVED_HANDLES = new Set(['admin', 'api', 'app', 'brand', 'connect', 'contentflows', 'dashboard', 'login', 'logout', 'mcp', 'portfolio', 'pricing', 'profile', 'signup', 'static', 'support', 'www']);
+const suggestHandle = (user) => String(user.studio || user.name || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30).replace(/-+$/, '');
+const isVisual = (a) => a.kind === 'image' || a.kind === 'video';
+const pfWorks = (userId) => db.prepare(`SELECT w.*, (SELECT COUNT(*) FROM portfolio_items i WHERE i.work_id = w.id) AS item_count,
+    (SELECT SUM(i.kind = 'image') FROM portfolio_items i WHERE i.work_id = w.id) AS photo_count
+  FROM portfolio_works w WHERE w.user_id = ? ORDER BY w.position, w.id`).all(userId);
+const pfItems = (workId) => db.prepare('SELECT * FROM portfolio_items WHERE work_id = ? ORDER BY position, id').all(workId);
+// The cover of a piece of work: the one the creator chose, else the first file with a picture.
+const pfCover = (w, items) => items.find((i) => i.id === w.cover_item_id) || items.find((i) => i.thumb_name) || items[0] || null;
+
+// The photos and films of a delivery, in the order the creator sees them, cover first.
+function visualAssets(p) {
+  const all = db.prepare('SELECT * FROM assets WHERE project_id = ? ORDER BY position, id').all(p.id).filter(isVisual);
+  const cover = all.find((a) => a.id === p.cover_asset_id);
+  return cover ? [cover, ...all.filter((a) => a !== cover)] : all;
+}
+// Deliveries the portfolio suggests: ones with photos or films that aren't in it yet and weren't turned down.
+function pfSuggestions(userId) {
+  return db.prepare(`SELECT p.* FROM projects p WHERE p.user_id = ? AND p.portfolio_dismissed = 0
+      AND NOT EXISTS (SELECT 1 FROM portfolio_works w WHERE w.project_id = p.id)
+    ORDER BY p.created_at DESC, p.id DESC`).all(userId)
+    .map((p) => ({ project: p, picks: visualAssets(p).slice(0, PF_AUTO_FILES) })).filter((s) => s.picks.length);
+}
+
+// Copies a file into a piece of work: the original is shared with the delivery (and kept when the
+// delivery's copy goes), the thumbnail is the portfolio's own copy.
+const insertItem = db.prepare(`INSERT INTO portfolio_items (work_id, asset_id, project_dir, original_name, stored_name, storage, mime, size, kind, position)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM portfolio_items WHERE work_id = ?))`);
+function addItem(workId, a) {
+  if (db.prepare('SELECT 1 FROM portfolio_items WHERE work_id = ? AND stored_name = ?').get(workId, a.stored_name)) return null;
+  const id = insertItem.run(workId, a.id, a.project_id, a.original_name, a.stored_name, a.storage, a.mime, a.size, a.kind, workId).lastInsertRowid;
+  copyThumb({ id, asset_id: a.id }, a);
+  return id;
+}
+function copyThumb(item, a = item.asset_id && db.prepare('SELECT * FROM assets WHERE id = ?').get(item.asset_id)) {
+  if (!a || !a.thumb_name) return null;
+  const name = `pf-${item.id}.jpg`;
+  try { fs.copyFileSync(path.join(THUMBS, a.thumb_name), path.join(THUMBS, name)); } catch (e) { return null; }
+  db.prepare('UPDATE portfolio_items SET thumb_name = ? WHERE id = ?').run(name, item.id);
+  return name;
+}
+function removeItemFiles(i) {
+  if (i.thumb_name) fs.rm(path.join(THUMBS, i.thumb_name), { force: true }, () => {});
+  if (i.view_name) { if (i.storage === 's3') { if (storage.enabled) storage.remove(i.view_name); } else fs.rm(path.join(THUMBS, i.view_name), { force: true }, () => {}); }
+  // The original goes only when neither a delivery nor another piece of work still uses it.
+  if (!db.prepare('SELECT 1 FROM assets WHERE stored_name = ?').get(i.stored_name) && !inPortfolio(i.stored_name))
+    removeOriginal({ storage: i.storage, stored_name: i.stored_name, project_id: i.project_dir });
+}
+function deleteItems(items) {
+  const del = db.prepare('DELETE FROM portfolio_items WHERE id = ?');
+  db.transaction(() => items.forEach((i) => del.run(i.id)))();
+  items.forEach(removeItemFiles);
+}
+function createWork(user, p, picks = visualAssets(p).slice(0, PF_AUTO_FILES)) {
+  const pos = db.prepare('SELECT COALESCE(MIN(position), 1) - 1 AS n FROM portfolio_works WHERE user_id = ?').get(user.id).n;
+  const id = db.prepare(`INSERT INTO portfolio_works (user_id, project_id, title, type, client_name, year, position, visible)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)`).run(user.id, p.id, p.title, p.type, p.client_name, String(p.created_at || '').slice(0, 4) || null, pos).lastInsertRowid;
+  picks.forEach((a) => addItem(id, a));
+  const coverAsset = picks.find((a) => a.id === p.cover_asset_id);
+  if (coverAsset) db.prepare('UPDATE portfolio_works SET cover_item_id = (SELECT id FROM portfolio_items WHERE work_id = ? AND asset_id = ?) WHERE id = ?').run(id, coverAsset.id, id);
+  return id;
+}
+
+const pfBack = (res, notice, hash = '') => res.redirect(`/portfolio${notice ? `?notice=${encodeURIComponent(notice)}` : ''}${hash}`);
+function ownWork(req, res, next) {
+  const w = db.prepare('SELECT * FROM portfolio_works WHERE id = ? AND user_id = ?').get(req.params.wid, req.user.id);
+  if (!w) return res.status(404).send(V.messagePage('Not found', 'That piece of work is not in your portfolio.'));
+  req.work = w;
+  next();
+}
+
+app.get('/portfolio', requireUser, (req, res) => {
+  res.send(V.portfolioAdmin({ user: req.user, works: pfWorks(req.user.id).map((w) => ({ ...w, cover: pfCover(w, pfItems(w.id)) })),
+    suggestions: pfSuggestions(req.user.id), origin: originOf(req), suggested: suggestHandle(req.user),
+    notice: req.query.notice, error: req.query.error }));
+});
+
+// The portfolio's address, contact and whether it's public.
+app.post('/portfolio/settings', requireUser, (req, res) => {
+  const handle = String(req.body.handle || '').trim().toLowerCase();
+  const contact = String(req.body.contact || '').trim().slice(0, 200);
+  const wantsPublic = !!req.body.public;
+  const fail = (msg) => res.redirect(`/portfolio?error=${encodeURIComponent(msg)}#settings`);
+  if (handle && (!HANDLE_RE.test(handle) || RESERVED_HANDLES.has(handle)))
+    return fail('Use 3 to 30 lowercase letters, numbers or dashes for your address.');
+  if (handle && db.prepare('SELECT 1 FROM users WHERE handle = ? AND id != ?').get(handle, req.user.id))
+    return fail('Another creator already uses that address. Try another.');
+  if (wantsPublic && !handle) return fail('Choose your portfolio address before you publish it.');
+  if (contact && !EMAIL_RE.test(contact) && !/^https?:\/\/[^\s]+$/i.test(contact))
+    return fail('For contact, add an email or a link that starts with https://');
+  db.prepare('UPDATE users SET handle = ?, portfolio_contact = ?, portfolio_public = ? WHERE id = ?')
+    .run(handle || null, contact || null, wantsPublic ? 1 : 0, req.user.id);
+  pfBack(res, wantsPublic ? 'Your portfolio is public.' : 'Portfolio saved. It is private until you publish it.', '#settings');
+});
+
+// Add a suggested delivery (or all of them) with the files the portfolio picked.
+app.post('/portfolio/add/:pid', requireUser, (req, res) => {
+  const p = db.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?').get(req.params.pid, req.user.id);
+  if (!p) return pfBack(res, 'That delivery no longer exists.');
+  const had = db.prepare('SELECT id FROM portfolio_works WHERE project_id = ?').get(p.id);
+  if (had) return res.redirect(`/portfolio/works/${had.id}`);
+  if (!visualAssets(p).length) return res.redirect(`/projects/${p.id}?notice=${encodeURIComponent('Add photos or films to this delivery before you put it in your portfolio.')}`);
+  const id = db.transaction(() => createWork(req.user, p))();
+  if (req.body.back === 'work') return res.redirect(`/portfolio/works/${id}?notice=added`);
+  pfBack(res, `“${p.title}” is in your portfolio.`, '#works');
+});
+app.post('/portfolio/add-all', requireUser, (req, res) => {
+  const list = pfSuggestions(req.user.id);
+  db.transaction(() => list.forEach((s) => createWork(req.user, s.project, s.picks)))();
+  pfBack(res, `Added ${list.length} ${list.length === 1 ? 'delivery' : 'deliveries'} to your portfolio.`, '#works');
+});
+app.post('/portfolio/dismiss/:pid', requireUser, (req, res) => {
+  db.prepare('UPDATE projects SET portfolio_dismissed = 1 WHERE id = ? AND user_id = ?').run(req.params.pid, req.user.id);
+  pfBack(res, 'Hidden from suggestions. You can still add it from the delivery’s page.', '#suggested');
+});
+
+// Order of the works on the public page: one step up or down.
+app.post('/portfolio/works/:wid/move', requireUser, ownWork, (req, res) => {
+  const list = pfWorks(req.user.id).map((w) => w.id);
+  const i = list.indexOf(req.work.id), j = i + (req.body.dir === 'up' ? -1 : 1);
+  if (j >= 0 && j < list.length) {
+    [list[i], list[j]] = [list[j], list[i]];
+    const set = db.prepare('UPDATE portfolio_works SET position = ? WHERE id = ?');
+    db.transaction(() => list.forEach((id, k) => set.run(k, id)))();
+  }
+  pfBack(res, '', '#works');
+});
+app.post('/portfolio/works/:wid/visible', requireUser, ownWork, (req, res) => {
+  db.prepare('UPDATE portfolio_works SET visible = ? WHERE id = ?').run(req.body.visible ? 1 : 0, req.work.id);
+  if (req.body.back === 'work') return res.redirect(`/portfolio/works/${req.work.id}?notice=saved`);
+  pfBack(res, req.body.visible ? `“${req.work.title}” shows on your portfolio.` : `“${req.work.title}” is hidden from your portfolio.`, '#works');
+});
+app.post('/portfolio/works/:wid/delete', requireUser, ownWork, (req, res) => {
+  const items = pfItems(req.work.id);
+  deleteItems(items);
+  db.prepare('DELETE FROM portfolio_works WHERE id = ?').run(req.work.id);
+  // Removed by hand: don't suggest it again straight away.
+  if (req.work.project_id) db.prepare('UPDATE projects SET portfolio_dismissed = 1 WHERE id = ?').run(req.work.project_id);
+  pfBack(res, `Removed “${req.work.title}” from your portfolio.`, '#works');
+});
+
+// One piece of work: its text, which files show, the cover and their order.
+app.get('/portfolio/works/:wid', requireUser, ownWork, (req, res) => {
+  const w = req.work;
+  const items = pfItems(w.id);
+  const project = w.project_id ? db.prepare('SELECT * FROM projects WHERE id = ?').get(w.project_id) : null;
+  const used = new Set(items.map((i) => i.stored_name));
+  const available = project ? visualAssets(project).filter((a) => !used.has(a.stored_name)) : [];
+  res.send(V.portfolioWork({ user: req.user, work: w, items, cover: pfCover(w, items), project, available, max: PF_MAX_FILES,
+    notice: { added: 'Added to your portfolio with a cover and your first photos and films. Change anything below.', saved: 'Saved.' }[req.query.notice] || req.query.notice }));
+});
+app.post('/portfolio/works/:wid', requireUser, ownWork, (req, res) => {
+  const b = req.body;
+  const clip = (v, n) => String(v || '').trim().slice(0, n) || null;
+  db.prepare('UPDATE portfolio_works SET title = ?, description = ?, year = ?, client_name = ?, show_client = ?, visible = ? WHERE id = ?').run(
+    clip(b.title, 120) || req.work.title, clip(b.description, 600), /^\d{4}$/.test(b.year || '') ? b.year : null,
+    clip(b.client_name, 80), b.show_client ? 1 : 0, b.visible ? 1 : 0, req.work.id);
+  res.redirect(`/portfolio/works/${req.work.id}?notice=saved`);
+});
+// Files picked from the delivery go in at the end.
+app.post('/portfolio/works/:wid/files', requireUser, ownWork, (req, res) => {
+  const w = req.work;
+  const ids = new Set([].concat(req.body.ids ?? []).map(Number));
+  const p = w.project_id && db.prepare('SELECT * FROM projects WHERE id = ?').get(w.project_id);
+  const room = PF_MAX_FILES - pfItems(w.id).length;
+  const picks = p ? visualAssets(p).filter((a) => ids.has(a.id)).slice(0, Math.max(0, room)) : [];
+  db.transaction(() => picks.forEach((a) => addItem(w.id, a)))();
+  res.redirect(`/portfolio/works/${w.id}?notice=${encodeURIComponent(picks.length ? `Added ${plural(picks.length, 'file')}.` : room <= 0 ? `A piece of work holds up to ${PF_MAX_FILES} files.` : 'Pick the files to add first.')}#files`);
+});
+const ownItem = (req) => db.prepare('SELECT * FROM portfolio_items WHERE id = ? AND work_id = ?').get(req.params.iid, req.work.id);
+app.post('/portfolio/works/:wid/files/:iid/remove', requireUser, ownWork, (req, res) => {
+  const i = ownItem(req);
+  if (i) {
+    deleteItems([i]);
+    if (req.work.cover_item_id === i.id) db.prepare('UPDATE portfolio_works SET cover_item_id = NULL WHERE id = ?').run(req.work.id);
+  }
+  res.redirect(`/portfolio/works/${req.work.id}#files`);
+});
+app.post('/portfolio/works/:wid/files/:iid/cover', requireUser, ownWork, (req, res) => {
+  const i = ownItem(req);
+  if (i) db.prepare('UPDATE portfolio_works SET cover_item_id = ? WHERE id = ?').run(i.id, req.work.id);
+  res.redirect(`/portfolio/works/${req.work.id}#files`);
+});
+app.post('/portfolio/works/:wid/files/:iid/move', requireUser, ownWork, (req, res) => {
+  const list = pfItems(req.work.id).map((i) => i.id);
+  const k = list.indexOf(Number(req.params.iid)), j = k + (req.body.dir === 'up' ? -1 : 1);
+  if (k >= 0 && j >= 0 && j < list.length) {
+    [list[k], list[j]] = [list[j], list[k]];
+    const set = db.prepare('UPDATE portfolio_items SET position = ? WHERE id = ?');
+    db.transaction(() => list.forEach((id, n) => set.run(n, id)))();
+  }
+  res.redirect(`/portfolio/works/${req.work.id}#files`);
+});
+
+// Thumbnails for the creator's own Portfolio pages, whether or not the portfolio has an address yet.
+app.get('/portfolio/f/:iid/thumb', requireUser, (req, res) => {
+  const i = db.prepare(`SELECT i.* FROM portfolio_items i JOIN portfolio_works w ON w.id = i.work_id WHERE i.id = ? AND w.user_id = ?`).get(req.params.iid, req.user.id);
+  const name = i && (i.thumb_name || copyThumb(i));
+  if (!name) return res.sendStatus(404);
+  res.sendFile(path.join(THUMBS, name), { maxAge: '7d' });
+});
+
+// ---------- portfolio: the public pages ----------
+// Anyone can open a published portfolio. The creator can always open their own, to preview it.
+function loadPortfolio(req, res, next) {
+  const owner = db.prepare('SELECT * FROM users WHERE handle = ?').get(String(req.params.handle || '').toLowerCase());
+  const isOwner = !!(owner && req.user && req.user.id === owner.id);
+  if (!owner || (!owner.portfolio_public && !isOwner))
+    return res.status(404).send(V.messagePage('Portfolio not found', 'This portfolio doesn’t exist or isn’t public right now.'));
+  req.owner = owner;
+  req.isOwner = isOwner;
+  next();
+}
+const publicWorks = (owner) => pfWorks(owner.id).filter((w) => w.visible && w.item_count);
+function publicWork(req) {
+  const w = db.prepare('SELECT * FROM portfolio_works WHERE id = ? AND user_id = ?').get(req.params.wid, req.owner.id);
+  return w && (w.visible || req.isOwner) ? w : null;
+}
+function publicItem(req) {
+  const i = db.prepare(`SELECT i.*, w.visible FROM portfolio_items i JOIN portfolio_works w ON w.id = i.work_id
+    WHERE i.id = ? AND w.user_id = ?`).get(req.params.iid, req.owner.id);
+  return i && (i.visible || req.isOwner) ? i : null;
+}
+
+app.get('/p/:handle', loadPortfolio, (req, res) => {
+  const o = req.owner;
+  const works = (req.isOwner ? pfWorks(o.id).filter((w) => w.visible && w.item_count) : publicWorks(o))
+    .map((w) => ({ ...w, cover: pfCover(w, pfItems(w.id)) }));
+  res.send(V.portfolioPage({ owner: o, brand: brandOf(billing.view(o)), works, preview: req.isOwner && !o.portfolio_public, isOwner: req.isOwner, origin: originOf(req) }));
+});
+app.get('/p/:handle/w/:wid', loadPortfolio, (req, res) => {
+  const w = publicWork(req);
+  if (!w) return res.status(404).send(V.messagePage('Not found', 'This piece of work isn’t in the portfolio.'));
+  const items = pfItems(w.id);
+  const list = publicWorks(req.owner);
+  const at = list.findIndex((x) => x.id === w.id);
+  const next = list.length > 1 ? list[(at + 1) % list.length] : null;
+  res.send(V.portfolioWorkPage({ owner: req.owner, brand: brandOf(billing.view(req.owner)), work: w, items, cover: pfCover(w, items),
+    next: next ? { ...next, cover: pfCover(next, pfItems(next.id)) } : null, preview: req.isOwner && (!req.owner.portfolio_public || !w.visible) }));
+});
+app.get('/p/:handle/f/:iid/thumb', loadPortfolio, (req, res) => {
+  const i = publicItem(req);
+  const name = i && (i.thumb_name || copyThumb(i));
+  if (!name) return res.sendStatus(404);
+  res.sendFile(path.join(THUMBS, name), { maxAge: '7d' });
+});
+// A screen-sized photo, made once per portfolio file (the delivery's own may be deleted with it).
+const pfViewJobs = new Map();
+function ensureItemView(i) {
+  if (i.view_name || i.kind !== 'image') return Promise.resolve(i.view_name || null);
+  if (pfViewJobs.has(i.id)) return pfViewJobs.get(i.id);
+  const job = (async () => {
+    const s3 = i.storage === 's3';
+    if (s3 && !storage.enabled) return null;
+    const tag = `pf-${i.id}`;
+    const made = s3 ? await viaRelay(i.stored_name, (url) => makeView(url, tag))
+      : await makeView(path.join(UPLOADS, String(i.project_dir), i.stored_name), tag);
+    if (!made) return null;
+    let name = made;
+    if (s3) {
+      const local = path.join(THUMBS, made);
+      name = `views/${tag}.jpg`;
+      try { await storage.putFile(name, local, 'image/jpeg'); } finally { fs.rm(local, { force: true }, () => {}); }
+    }
+    if (!db.prepare('UPDATE portfolio_items SET view_name = ? WHERE id = ?').run(name, i.id).changes) {
+      if (s3) storage.remove(name); else fs.rm(path.join(THUMBS, name), { force: true }, () => {});
+      return null;
+    }
+    return name;
+  })().catch((e) => { console.error(`portfolio view failed for item ${i.id}: ${e.message}`); return null; })
+    .finally(() => pfViewJobs.delete(i.id));
+  pfViewJobs.set(i.id, job);
+  return job;
+}
+app.get('/p/:handle/f/:iid/view', loadPortfolio, async (req, res) => {
+  const i = publicItem(req);
+  if (!i) return res.sendStatus(404);
+  const name = await ensureItemView(i);
+  if (!name) return res.redirect(302, `/p/${req.owner.handle}/f/${i.id}/media`);
+  res.set({ 'Cache-Control': 'public, max-age=604800', 'X-Content-Type-Options': 'nosniff' });
+  if (i.storage !== 's3') return res.sendFile(path.join(THUMBS, name), (e) => { if (e && !res.headersSent) res.sendStatus(404); });
+  try { res.type('image/jpeg'); pipeline(await storage.getStream(name), res, () => {}); } catch (e) {
+    if (!res.headersSent) res.redirect(302, `/p/${req.owner.handle}/f/${i.id}/media`);
+  }
+});
+// Films (and photos the view can't be made for) stream from the original. Nothing in a portfolio downloads.
+app.get('/p/:handle/f/:iid/media', loadPortfolio, async (req, res) => {
+  const i = publicItem(req);
+  if (!i || !opensInline(i.mime)) return res.sendStatus(404);
+  // A photo's full-size original is only sent when its screen-sized view can't be made.
+  if (i.kind === 'image' && await ensureItemView(i)) return res.sendStatus(404);
+  if (i.storage === 's3') return sendFromStorage(res, i, false);
+  res.type(i.mime || 'application/octet-stream');
+  res.sendFile(path.join(UPLOADS, String(i.project_dir), i.stored_name),
+    { headers: { ...fileHeaders, 'Content-Disposition': storage.disposition('inline', i.original_name) } });
 });
 
 const importFile = makeImporter({ db, token, storage, kindOf, makeThumb, queueView, insertAsset, spaceProblem, spaceLeft, reserved, MAX_UPLOAD, UPLOADS, fmtSize: V.fmtSize, storeFromBucket });
