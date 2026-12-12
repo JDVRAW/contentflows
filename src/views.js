@@ -103,6 +103,7 @@ const APP_ICONS = {
   storage: '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="3.5" stroke="currentColor" stroke-width="1.4"/><rect class="ic-acc" x="7" y="10.5" width="6" height="3" rx="1.5" fill="#E5402A"/></svg>',
   profile: '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="8.5" r="3.75" stroke="currentColor" stroke-width="1.4"/><path d="M4.75 19.5c1.2-3.2 4-4.75 7.25-4.75s6.05 1.55 7.25 4.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
   logout: '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M13.5 4.5h-6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path class="ic-acc" d="M11 12h8.5m0 0-3-3m3 3-3 3" stroke="#E5402A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  portfolio: '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 15.5l4.5-4 4 3.5 3-2.5 5 4" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle class="ic-acc" cx="16" cy="9.5" r="1.6" fill="#E5402A"/></svg>',
   ai: '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5.5 12a6.5 6.5 0 1 1 13 0 6.5 6.5 0 0 1-13 0Z" stroke="currentColor" stroke-width="1.4"/><path class="ic-acc" d="M12 8.5l1 2.5 2.5 1-2.5 1-1 2.5-1-2.5-2.5-1 2.5-1 1-2.5Z" fill="#E5402A"/></svg>',
 };
 
@@ -110,11 +111,12 @@ const APP_ICONS = {
 // drawer, with the app's own links. Hovering "Deliveries" opens the menu like "Product" on the home page; clicking it opens the list.
 // The studio name opens a small account dropdown with Profile, Connect AI, Plans and Log out.
 function appNav(user, current = '') {
-  const acct = [{ href: '/profile', icon: 'profile', label: 'Profile' }, { href: '/connect', icon: 'ai', label: 'Connect AI' }, { href: '/pricing', icon: 'storage', label: 'Plans and storage' }];
+  const acct = [{ href: '/profile', icon: 'profile', label: 'Profile' }, { href: '/portfolio', icon: 'portfolio', label: 'Portfolio' }, { href: '/connect', icon: 'ai', label: 'Connect AI' }, { href: '/pricing', icon: 'storage', label: 'Plans and storage' }];
   const cur = (href) => (href === current ? ' aria-current="page"' : '');
   const rows = [
     { href: '/dashboard', icon: 'deliveries', label: 'All deliveries', desc: 'Your projects, links and downloads' },
     { href: '/dashboard#new', icon: 'new', label: 'New delivery', desc: 'Send a whole shoot in minutes' },
+    { href: '/portfolio', icon: 'portfolio', label: 'Portfolio', desc: 'Your best work, one link for new clients' },
     { href: '/pricing', icon: 'storage', label: 'Plans and storage', desc: 'See your space, get more' },
   ];
   const row = (r) => `<a class="am-row" href="${r.href}"><span class="am-ic">${APP_ICONS[r.icon]}</span><span class="am-txt"><b>${r.label}${ARROW}</b><small>${r.desc}</small></span></a>`;
@@ -531,6 +533,7 @@ function profileHero(user, projects, usage) {
       </div>
       <div class="ph-actions">
         <a class="btn ghost" href="/profile#look">Edit profile</a>
+        <a class="btn ghost" href="/portfolio">Portfolio</a>
         <a class="btn" href="#new">New delivery</a>
       </div>
     </div>
@@ -686,7 +689,19 @@ function mailBox(p, mail) {
   </form>`;
 }
 
-function projectPage({ user, project: p, assets, folders = [], collapsed = [], folderLinks = {}, folderOrder = [], sorts = {}, stats, origin, saved, notice, mail = {}, direct, storageMissing, usage, vault }) {
+// On a delivery's page: whether it's in the creator's portfolio, with a way in or out.
+function portfolioCard(p, pf) {
+  if (!pf) return '';
+  if (pf.work) return `<section class="pf-strip-card"><span class="pf-strip-ic">${APP_ICONS.portfolio}</span><div><b>In your portfolio${pf.work.visible ? '' : ' (hidden)'}</b>
+    <p class="muted small">${pf.work.item_count} file${pf.work.item_count === 1 ? '' : 's'} picked. They stay in your portfolio even if this delivery is deleted.</p></div>
+    <a class="btn ghost small" href="/portfolio/works/${pf.work.id}">Edit in portfolio</a></section>`;
+  if (!pf.visual) return '';
+  return `<section class="pf-strip-card"><span class="pf-strip-ic">${APP_ICONS.portfolio}</span><div><b>Show this in your portfolio</b>
+    <p class="muted small">Adds a cover and up to 12 photos and films to the page you share with new clients. The client's name stays hidden.</p></div>
+    <form method="post" action="/portfolio/add/${p.id}"><input type="hidden" name="back" value="work"><button class="btn ghost small">Add to portfolio</button></form></section>`;
+}
+
+function projectPage({ user, project: p, assets, folders = [], collapsed = [], folderLinks = {}, folderOrder = [], sorts = {}, stats, origin, saved, notice, mail = {}, direct, storageMissing, usage, vault, portfolio }) {
   const link = `${origin}/d/${p.share_token}`;
   const left = usage && usage.plan.limit !== Infinity ? usage.plan.limit - usage.used : null;
   return layout({ title: p.title, user, current: '/dashboard', scripts: ['/static/spiral.js', '/static/upload.js', '/static/files.js', '/static/vault.js'], body: `
@@ -706,6 +721,8 @@ function projectPage({ user, project: p, assets, folders = [], collapsed = [], f
     <div class="stats"><div><b>${stats.views}</b><span>views</span></div><div><b>${stats.downloads}</b><span>downloads</span></div><div><b>${stats.last ? fmtDate(stats.last) : '—'}</b><span>last activity</span></div></div>
     ${mailBox(p, mail)}
   </section>
+
+  ${portfolioCard(p, portfolio)}
 
   <section>
     <div id="drop" class="drop has-spiral" data-project="${p.id}"${direct ? ' data-direct="1"' : ''} data-spiral-host>
@@ -1171,7 +1188,7 @@ function deliveryHeader({ studio, brand, links, cta }) {
   <div class="am-bar">
     ${brand && brand.dark ? `<a class="am-logo am-brand" href="#top">${brandMark(brand)}</a>` : `<a class="am-logo am-studio" href="#top">${esc(studio)}</a>`}
     <nav class="am-links" id="am-links" aria-label="Delivery">${links.map((l) => `<a class="am-link" href="${l.href}">${esc(l.label)}</a>`).join('')}<span class="am-dot" id="am-dot" aria-hidden="true"></span></nav>
-    <div class="am-right">${cta ? `<a class="am-cta" href="${cta.href}">${DL_ICON}<span>${esc(cta.label)}</span></a>` : ''}
+    <div class="am-right">${cta ? `<a class="am-cta" href="${cta.href}">${cta.icon === false ? '' : DL_ICON}<span>${esc(cta.label)}</span></a>` : ''}
       <button class="am-burger" id="am-burger" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="am-mobile">${burger}</button></div>
   </div>
   <div class="am-mobile" id="am-mobile" aria-hidden="true">
@@ -1313,4 +1330,240 @@ ${canDl ? `<div class="dl-selbar" id="dl-selbar" aria-live="polite">
 <script>window.CF_ITEMS = ${JSON.stringify(items).replace(/</g, '\\u003c')};</script>` });
 }
 
-module.exports = { profilePage, byFolder, SORTS, landing, authForm, dashboard, projectPage, connectPage, unlockPage, deliveryPage, messagePage, pricingPage, fmtSize, fmtDate, TYPES };
+// ---------- portfolio ----------
+const pfLink = (origin, handle) => `${origin}/p/${handle}`;
+const pfThumb = (i) => (i && i.thumb_name ? `/portfolio/f/${i.id}/thumb` : null);
+const pfMeta = (w) => [TYPES[w.type] || null, w.year, w.show_client && w.client_name ? `for ${w.client_name}` : null].filter(Boolean);
+const copyScript = `<script>document.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => {
+  const i = document.querySelector(b.dataset.copy); i.select(); navigator.clipboard?.writeText(i.value).catch(() => document.execCommand('copy'));
+  const t = b.textContent; b.textContent = 'Copied'; setTimeout(() => (b.textContent = t), 1400); }));</script>`;
+
+// The creator's portfolio page in the app: its address and whether it's public, the deliveries in it,
+// and the deliveries the portfolio suggests, each with a cover and files already picked.
+function portfolioAdmin({ user, works, suggestions, origin, suggested, notice, error }) {
+  const live = !!(user.portfolio_public && user.handle);
+  const shown = works.filter((w) => w.visible && w.item_count).length;
+  const status = live ? '<span class="pf-pill on">Public</span>' : '<span class="pf-pill">Private</span>';
+  const move = (w, dir, label, off) => `<form method="post" action="/portfolio/works/${w.id}/move"><input type="hidden" name="dir" value="${dir}"><button class="icon-btn" ${off ? 'disabled' : ''} aria-label="Move ${esc(w.title)} ${dir}" title="${label}">${dir === 'up' ? '↑' : '↓'}</button></form>`;
+  return layout({ title: 'Portfolio', user, current: '/portfolio', bodyClass: 'pf-app', body: `
+<main class="wrap pf-admin">
+  <div class="page-head"><div><h1>Portfolio</h1>
+    <p class="muted">Your best work from your deliveries, on one page you can send to new clients.</p></div>
+    ${user.handle ? `<a class="btn ghost" href="/p/${esc(user.handle)}" target="_blank" rel="noopener">${live ? 'Open portfolio' : 'Preview portfolio'}</a>` : ''}</div>
+  ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
+  ${error ? `<p class="error">${esc(error)}</p>` : ''}
+
+  <section class="pf-settings" id="settings">
+    <div class="pf-settings-head"><div><h3>Your portfolio link ${status}</h3>
+      <p class="muted small">${live ? `${shown} piece${shown === 1 ? '' : 's'} of work showing. Clients' names stay off unless you turn them on for a piece of work.` : 'Only you can see it until you publish it. Nothing from a delivery shows until you add that delivery below.'}</p></div></div>
+    ${live ? `<div class="copy pf-copy"><input readonly value="${esc(pfLink(origin, user.handle))}" id="pf-link"><button class="btn" type="button" data-copy="#pf-link">Copy</button></div>` : ''}
+    <form method="post" action="/portfolio/settings" class="pf-form">
+      <label>Address<span class="pf-handle"><span class="muted">${esc(origin.replace(/^https?:\/\//, ''))}/p/</span><input name="handle" value="${esc(user.handle || suggested)}" pattern="[a-z0-9][a-z0-9\\-]{1,28}[a-z0-9]" maxlength="30" required autocapitalize="off" spellcheck="false" aria-label="Portfolio address"></span></label>
+      <label>Get in touch <span class="muted">(email or link, optional)</span><input name="contact" value="${esc(user.portfolio_contact || '')}" placeholder="hello@yourstudio.com or https://instagram.com/yourstudio" maxlength="200"></label>
+      <label class="check pf-public"><input type="checkbox" name="public" value="1"${user.portfolio_public ? ' checked' : ''}> <span><b>Public</b> <span class="muted">Anyone with the link can see your portfolio.</span></span></label>
+      <div class="pf-form-end"><button class="btn">Save</button></div>
+    </form>
+  </section>
+
+  <section id="works">
+    <div class="ph-section-head"><h2>In your portfolio</h2>${works.length ? `<span class="muted small">${works.length} piece${works.length === 1 ? '' : 's'} of work · shown in this order</span>` : ''}</div>
+    ${works.length ? `<ol class="pf-list">${works.map((w, k) => `
+      <li class="pf-row${w.visible ? '' : ' is-hidden'}">
+        <a class="pf-row-cover" href="/portfolio/works/${w.id}">${pfThumb(w.cover) ? `<img src="${pfThumb(w.cover)}" alt="" loading="lazy">` : '<span class="cover-empty"></span>'}</a>
+        <div class="pf-row-txt"><a href="/portfolio/works/${w.id}"><b>${esc(w.title)}</b></a>
+          <span class="muted small">${[...pfMeta(w), `${w.item_count} file${w.item_count === 1 ? '' : 's'}`].map(esc).join(' · ')}${w.project_id ? '' : ' · delivery deleted, files kept'}</span></div>
+        <div class="pf-row-actions">
+          ${w.visible ? '<span class="pf-pill on small">Showing</span>' : '<span class="pf-pill small">Hidden</span>'}
+          <form method="post" action="/portfolio/works/${w.id}/visible">${w.visible ? '' : '<input type="hidden" name="visible" value="1">'}<button class="btn ghost small">${w.visible ? 'Hide' : 'Show'}</button></form>
+          <a class="btn ghost small" href="/portfolio/works/${w.id}">Edit</a>
+          ${move(w, 'up', 'Move up', k === 0)}${move(w, 'down', 'Move down', k === works.length - 1)}
+        </div>
+      </li>`).join('')}</ol>`
+    : '<div class="pf-empty"><p class="muted">Nothing here yet. Add deliveries from the suggestions below and they show on your portfolio.</p></div>'}
+  </section>
+
+  <section id="suggested">
+    <div class="ph-section-head"><h2>Ready to add</h2>${suggestions.length > 1 ? `<form method="post" action="/portfolio/add-all"><button class="btn small">Add all ${suggestions.length}</button></form>` : ''}</div>
+    <p class="muted small pf-lede">Made from your deliveries: each one already has a cover and up to 12 photos and films picked. Nothing goes public until you add it, and you can change the files after.</p>
+    ${suggestions.length ? `<div class="pf-suggest">${suggestions.map(({ project: p, picks }) => `
+      <article class="pf-card">
+        <div class="pf-strip pf-n${Math.min(4, picks.length)}">${picks.slice(0, 4).map((a) => (a.thumb_name ? `<img src="/d/${p.share_token}/thumb/${a.id}" alt="" loading="lazy">` : '<span class="cover-empty"></span>')).join('')}</div>
+        <div class="pf-card-body">
+          <span class="tag">${esc(TYPES[p.type] || p.type)}</span>
+          <h3>${esc(p.title)}</h3>
+          <p class="muted small">${picks.length} photo${picks.length === 1 ? '' : 's'} and film${picks.length === 1 ? '' : 's'} picked${p.client_name ? ` · client name hidden` : ''}</p>
+          <div class="pf-card-actions">
+            <form method="post" action="/portfolio/add/${p.id}"><button class="btn small">Add to portfolio</button></form>
+            <form method="post" action="/portfolio/add/${p.id}"><input type="hidden" name="back" value="work"><button class="btn ghost small">Add and edit</button></form>
+            <form method="post" action="/portfolio/dismiss/${p.id}"><button class="link small muted">Not this one</button></form>
+          </div>
+        </div>
+      </article>`).join('')}</div>`
+    : `<div class="pf-empty"><p class="muted">${works.length ? 'Every delivery with photos or films is already in your portfolio.' : 'Deliveries with photos or films show up here, ready to add.'}</p></div>`}
+  </section>
+</main>${copyScript}` });
+}
+
+// One piece of work: its words, whether it shows, and which of the delivery's files are in it.
+function portfolioWork({ user, work: w, items, cover, project, available, max, notice }) {
+  const tile = (i, k) => `<li class="pf-file">
+      <div class="pf-file-img">${pfThumb(i) ? `<img src="${pfThumb(i)}" alt="" loading="lazy">` : `<span class="cover-empty"></span>`}${i.kind === 'video' ? '<span class="pf-kind">Film</span>' : ''}${cover && cover.id === i.id ? '<span class="pf-kind cover">Cover</span>' : ''}</div>
+      <div class="pf-file-actions">
+        ${cover && cover.id === i.id ? '' : `<form method="post" action="/portfolio/works/${w.id}/files/${i.id}/cover"><button class="link small">Make cover</button></form>`}
+        <form method="post" action="/portfolio/works/${w.id}/files/${i.id}/move"><input type="hidden" name="dir" value="up"><button class="icon-btn" ${k === 0 ? 'disabled' : ''} aria-label="Move earlier" title="Move earlier">←</button></form>
+        <form method="post" action="/portfolio/works/${w.id}/files/${i.id}/move"><input type="hidden" name="dir" value="down"><button class="icon-btn" ${k === items.length - 1 ? 'disabled' : ''} aria-label="Move later" title="Move later">→</button></form>
+        <form method="post" action="/portfolio/works/${w.id}/files/${i.id}/remove"><button class="icon-btn danger" aria-label="Remove ${esc(i.original_name)} from the portfolio" title="Remove from portfolio">✕</button></form>
+      </div>
+    </li>`;
+  return layout({ title: w.title, user, current: '/portfolio', bodyClass: 'pf-app', body: `
+<main class="wrap pf-admin">
+  <a class="back" href="/portfolio#works">← Portfolio</a>
+  <div class="page-head"><div><span class="tag">${esc(TYPES[w.type] || 'Work')}</span><h1>${esc(w.title)}</h1>
+    <p class="muted">${project ? `From the delivery <a class="link" href="/projects/${project.id}">${esc(project.title)}</a>` : 'Its delivery was deleted. These files are kept for your portfolio.'}</p></div>
+    ${user.handle ? `<a class="btn ghost" href="/p/${esc(user.handle)}/w/${w.id}" target="_blank" rel="noopener">Preview</a>` : ''}</div>
+  ${notice ? `<p class="notice">${esc(notice)}</p>` : ''}
+
+  <section class="settings">
+    <form method="post" action="/portfolio/works/${w.id}" class="pf-work-form">
+      <label>Title<input name="title" value="${esc(w.title)}" maxlength="120" required></label>
+      <label>Year<input name="year" value="${esc(w.year || '')}" inputmode="numeric" pattern="\\d{4}" maxlength="4" placeholder="2026"></label>
+      <label class="span2">About this work <span class="muted">(optional)</span><textarea name="description" rows="3" maxlength="600" placeholder="The brief, the idea, the crew, what it was for.">${esc(w.description || '')}</textarea></label>
+      <label>Client name<input name="client_name" value="${esc(w.client_name || '')}" maxlength="80"></label>
+      <label class="check pf-showclient"><input type="checkbox" name="show_client" value="1"${w.show_client ? ' checked' : ''}> <span>Show the client's name <span class="muted">Only with their OK.</span></span></label>
+      <label class="check span2"><input type="checkbox" name="visible" value="1"${w.visible ? ' checked' : ''}> <span><b>Show on my portfolio</b> <span class="muted">Off keeps it here, hidden from everyone else.</span></span></label>
+      <div class="span2 pf-form-end"><button class="btn">Save</button></div>
+    </form>
+  </section>
+
+  <section id="files">
+    <div class="ph-section-head"><h2>Files <span class="muted">${items.length}</span></h2><span class="muted small">Shown in this order. The cover leads.</span></div>
+    ${items.length ? `<ol class="pf-files">${items.map(tile).join('')}</ol>` : '<div class="pf-empty"><p class="muted">No files yet, so this work doesn\'t show. Add some from the delivery below.</p></div>'}
+  </section>
+
+  ${project ? `<section id="add">
+    <div class="ph-section-head"><h2>Add from the delivery</h2><span class="muted small">${available.length ? `${available.length} more photo${available.length === 1 ? '' : 's'} and film${available.length === 1 ? '' : 's'}` : 'Every photo and film is already in'}</span></div>
+    ${available.length ? `<form method="post" action="/portfolio/works/${w.id}/files" class="pf-add">
+      <ul class="pf-files pick">${available.map((a) => `<li class="pf-file"><label class="pf-file-img">${a.thumb_name ? `<img src="/d/${project.share_token}/thumb/${a.id}" alt="" loading="lazy">` : '<span class="cover-empty"></span>'}${a.kind === 'video' ? '<span class="pf-kind">Film</span>' : ''}<input type="checkbox" name="ids" value="${a.id}" aria-label="Add ${esc(a.original_name)}"></label></li>`).join('')}</ul>
+      <div class="pf-form-end"><span class="muted small">Up to ${max} files per piece of work.</span><button class="btn">Add selected</button></div>
+    </form>` : ''}
+  </section>` : ''}
+
+  <section class="pf-danger">
+    <form method="post" action="/portfolio/works/${w.id}/delete"${confirmAttr('Remove this work from your portfolio? The delivery itself is not touched.')}><button class="btn ghost small danger">Remove from portfolio</button></form>
+    <p class="muted small">Files in your portfolio stay even if their delivery is deleted later, and count toward your storage until you remove them here.</p>
+  </section>
+</main>` });
+}
+
+// ---------- portfolio: public pages ----------
+// Laid out like a client delivery: full-screen opening, the work as large covers, and a closing card.
+const pfName = (o) => o.studio || o.name;
+const contactHref = (c) => (c ? (/^https?:\/\//i.test(c) ? c : `mailto:${c}`) : null);
+const previewBar = (o, text) => `<div class="pf-preview-bar"><span>${esc(text)}</span><a href="/portfolio">Edit portfolio</a></div>`;
+
+function portfolioPage({ owner: o, brand, works, preview, isOwner }) {
+  const name = pfName(o);
+  const base = `/p/${o.handle}`;
+  const lead = works.find((w) => w.cover);
+  const hero = o.header_photo ? `/brand/${o.header_photo}` : lead && lead.cover.thumb_name ? `${base}/f/${lead.cover.id}/${lead.cover.kind === 'image' ? 'view' : 'thumb'}` : null;
+  const contact = contactHref(o.portfolio_contact);
+  const kinds = [...new Set(works.map((w) => TYPES[w.type]).filter(Boolean))].slice(0, 4);
+  const coverSrc = (w) => (w.cover ? `${base}/f/${w.cover.id}/${w.cover.kind === 'image' ? 'view' : 'thumb'}` : null);
+  return layout({ title: `${name} · Portfolio`, bodyClass: 'delivery portfolio',
+    header: deliveryHeader({ studio: name, brand, links: [...(works.length ? [{ href: '#work', label: 'Work' }] : []), { href: '#about', label: 'About' }], cta: contact ? { href: contact, label: 'Get in touch', icon: false } : null })
+      , body: `
+${preview ? previewBar(o, 'Preview: your portfolio is private. Only you can see this page.') : isOwner ? previewBar(o, 'This is your public portfolio.') : ''}
+<section class="fs-hero pf-hero" id="top" data-header-theme="light">
+  ${hero ? `<img class="fs-media" src="${esc(hero)}" alt="">` : ''}
+  <div class="pf-hero-id">
+    ${o.avatar ? `<img class="pf-avatar" src="/brand/${esc(o.avatar)}" alt="">` : ''}
+    <h1 class="fs-title">${esc(name)}${o.bio ? `<br><span>${esc(o.bio)}</span>` : ''}</h1>
+  </div>
+  <div class="fs-aside">
+    <p class="fs-mono">${works.length} selected work${works.length === 1 ? '' : 's'}${kinds.length ? `<br>${kinds.map(esc).join(' · ')}` : ''}</p>
+    ${works.length ? '<a class="fs-cta" href="#work">See the work</a>' : ''}
+  </div>
+</section>
+
+<section class="lp lp-light pf-works" id="work" data-header-theme="dark">
+  <div class="lp-inner">
+    <p class="lp-label">(01) Selected work</p>
+    ${works.length ? `<div class="pf-grid">${works.map((w, k) => `
+      <a class="pf-work${k === 0 && works.length > 1 && works.length % 2 ? ' wide' : ''}" href="${base}/w/${w.id}">
+        <div class="pf-work-img">${coverSrc(w) ? `<img src="${coverSrc(w)}" alt="" loading="${k < 2 ? 'eager' : 'lazy'}">` : ''}${w.cover && w.cover.kind === 'video' ? '<span class="dl-play" aria-hidden="true"></span>' : ''}</div>
+        <div class="pf-work-txt"><h3>${esc(w.title)}</h3><span>${pfMeta(w).map(esc).join(' · ')}${pfMeta(w).length ? ' · ' : ''}${w.item_count} ${w.item_count === 1 ? 'piece' : 'pieces'}</span></div>
+      </a>`).join('')}</div>` : `<p class="lp-body pf-none">${isOwner ? 'Nothing is showing yet. Add deliveries from your Portfolio page.' : 'New work is on the way.'}</p>`}
+  </div>
+</section>
+
+<footer class="end dl-end" id="about" data-header-theme="light">
+  <div class="end-inner">
+    <div class="dl-end-sym">${SYMBOL('anim-loader')}</div>
+    <p class="lp-label">(About)</p>
+    <h2 class="end-title">${esc(name)}${o.bio ? `<br><span>${esc(o.bio)}</span>` : ''}</h2>
+    ${contact ? `<a class="fs-cta" href="${esc(contact)}"${contact.startsWith('http') ? ' target="_blank" rel="noopener"' : ''}>Get in touch</a>` : ''}
+    ${contact ? `<p class="end-sub">${esc(o.portfolio_contact.replace(/^https?:\/\//i, ''))}</p>` : ''}
+  </div>
+  <div class="end-foot"><span class="fs-mono">© ${esc(name)}</span><a class="dl-made" href="/" aria-label="Made with ContentFlows">Made with <span class="foot-logo">${LOGO}</span></a></div>
+</footer>` });
+}
+
+function portfolioWorkPage({ owner: o, brand, work: w, items, cover, next, preview }) {
+  const name = pfName(o);
+  const base = `/p/${o.handle}`;
+  const contact = contactHref(o.portfolio_contact);
+  const meta = pfMeta(w);
+  const visual = items.filter((i) => i.kind === 'image' || i.kind === 'video');
+  const list = cover ? [cover, ...visual.filter((i) => i.id !== cover.id)] : visual;
+  const src = (i) => `${base}/f/${i.id}/${i.kind === 'image' ? 'view' : 'media'}`;
+  const data = list.map((i) => ({ id: i.id, kind: i.kind, name: w.title, mime: i.mime, size: i.size, src: src(i), poster: i.thumb_name ? `${base}/f/${i.id}/thumb` : null, dl: null }));
+  const tileShape = (i) => { const r = thumbRatio(i.thumb_name); return r ? ` data-ar="${Math.min(3, Math.max(0.4, r))}"` : ''; };
+  return layout({ title: `${w.title} · ${name}`, bodyClass: 'delivery portfolio', scripts: ['/static/gallery.js'],
+    header: deliveryHeader({ studio: name, brand, links: [{ href: base, label: 'All work' }, { href: '#work', label: 'Gallery' }], cta: contact ? { href: contact, label: 'Get in touch', icon: false } : null })
+      .replace(/href="#top"/, `href="${base}"`), body: `
+${preview ? previewBar(o, 'Preview: only you can see this page right now.') : ''}
+<section class="fs-hero dl-hero" id="top" data-header-theme="light">
+  ${cover && cover.thumb_name ? `<div class="fs-backdrop" style="background-image:url('${base}/f/${cover.id}/thumb')" aria-hidden="true"></div>` : ''}
+  ${cover ? (cover.kind === 'video'
+    ? `<video class="fs-media" src="${base}/f/${cover.id}/media"${cover.thumb_name ? ` poster="${base}/f/${cover.id}/thumb"` : ''} autoplay muted loop playsinline preload="metadata"></video>`
+    : `<img class="fs-media" src="${base}/f/${cover.id}/view" alt="">`) : ''}
+  <h1 class="fs-title">${esc(w.title)}${meta.length ? `<br><span>${meta.map(esc).join(' · ')}</span>` : ''}</h1>
+  <div class="fs-aside"><p class="fs-mono">${list.length} piece${list.length === 1 ? '' : 's'}<br>By ${esc(name)}</p><a class="fs-cta" href="#work">View gallery</a></div>
+</section>
+
+${w.description ? `<section class="lp lp-light dl-intro" data-header-theme="dark"><div class="lp-inner">
+  <p class="lp-label">(About this work)</p>
+  <h2 class="lp-statement dl-note${w.description.length > 150 ? ' is-long' : ''}">${esc(w.description).replace(/\n/g, '<br>')}</h2>
+</div></section>` : ''}
+
+<section class="lp lp-light dl-gallery" id="work" data-header-theme="dark">
+  <div class="lp-inner">
+    <p class="lp-label">(01) Gallery</p>
+    <div class="dl-board"><div class="dl-group"><div class="dl-grid">${list.map((i, k) => `
+      <figure class="dl-tile ${i.kind}" data-index="${k}"${tileShape(i)} data-id="${i.id}" data-kind="${i.kind}" data-size="${i.size}" tabindex="0" aria-label="Open ${i.kind === 'video' ? 'film' : 'photo'} ${k + 1}">
+        ${i.thumb_name ? `<img loading="lazy" src="${base}/f/${i.id}/thumb" alt="">` : '<div class="dl-noimg"></div>'}
+        ${i.kind === 'video' ? '<span class="dl-play" aria-hidden="true"></span>' : ''}
+      </figure>`).join('')}</div></div></div>
+  </div>
+</section>
+
+<footer class="end dl-end" data-header-theme="light">
+  <div class="end-inner">
+    ${next ? `<p class="lp-label">(Next work)</p>
+    <a class="pf-next" href="${base}/w/${next.id}">${next.cover && next.cover.thumb_name ? `<img src="${base}/f/${next.cover.id}/thumb" alt="">` : ''}<h2 class="end-title">${esc(next.title)}<br><span>${pfMeta(next).map(esc).join(' · ') || 'See the work'}</span></h2></a>`
+    : `<div class="dl-end-sym">${SYMBOL('anim-loader')}</div><h2 class="end-title">${esc(w.title)}<br><span>by ${esc(name)}.</span></h2>`}
+    <div class="pf-end-actions"><a class="fs-cta" href="${base}">All work</a>${contact ? `<a class="fs-cta ghost" href="${esc(contact)}"${contact.startsWith('http') ? ' target="_blank" rel="noopener"' : ''}>Get in touch</a>` : ''}</div>
+  </div>
+  <div class="end-foot"><span class="fs-mono">© ${esc(name)}</span><a class="dl-made" href="/" aria-label="Made with ContentFlows">Made with <span class="foot-logo">${LOGO}</span></a></div>
+</footer>
+
+<div id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Viewer" tabindex="-1">
+  <div class="lb-top"><span class="lb-count"></span><span class="lb-name"></span><div class="lb-actions"><a class="fs-cta lb-dl" hidden>Download</a><button type="button" class="lb-close" aria-label="Close">Close</button></div></div>
+  <button type="button" class="lb-prev" aria-label="Previous"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M12.5 4.5 7 10l5.5 5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <div class="lb-stage"></div>
+  <button type="button" class="lb-next" aria-label="Next"><svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M7.5 4.5 13 10l-5.5 5.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+</div>
+<script>window.CF_ITEMS = ${JSON.stringify(data).replace(/</g, '\\u003c')};</script>` });
+}
+
+module.exports = { portfolioAdmin, portfolioWork, portfolioPage, portfolioWorkPage, profilePage, byFolder, SORTS, landing, authForm, dashboard, projectPage, connectPage, unlockPage, deliveryPage, messagePage, pricingPage, fmtSize, fmtDate, TYPES };
